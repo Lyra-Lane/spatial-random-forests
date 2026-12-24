@@ -81,7 +81,6 @@ install.packages(c("spatialRF", "spdep", "blockCV", "sf", "knitr", "rmarkdown"))
 
 **Notes on the single-split experiments**
 
-- The [250-observation RFsp chunk](BCEF.Rmd#L94-L128) references `dist_test_to_train` without defining it. If spatial predictors are selected, rendering the whole notebook can stop there. You can skip this chunk to explore the other models.
 - In the 1,000-observation example, the forest models use a spatial block split and the LMMs use stratified sampling. Their test errors come from different test sets.
 
 ## Credits
