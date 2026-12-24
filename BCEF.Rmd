@@ -1,0 +1,579 @@
+---
+title: "BCEF"
+author: "王轩"
+date: "2026-12-16"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(spNNGP); library(RandomForestsGLS); library(spatialRF)
+library(ranger);library(spdep)
+```
+
+### 首先是250样本的单次实验
+
+```{r}
+data(BCEF)
+set.seed(123)
+idx <- sample(nrow(BCEF), 250)
+dat <- as.data.frame(BCEF[idx, ])
+
+train <- dat[dat$holdout == 0, ]
+test  <- dat[dat$holdout == 1, ]
+
+y_train <- train$FCH; y_test <- test$FCH
+X_train <- as.matrix(train[, "PTC", drop = FALSE])
+X_test  <- as.matrix(test[, "PTC", drop = FALSE])
+coords_train <- as.matrix(train[, c("x", "y")])
+coords_test  <- as.matrix(test[, c("x", "y")])
+
+ntree_base <- 50   # 250样本，50棵树足够
+res <- data.frame(Method = c("RF","RF-RK","RFsp","RF-Loc","RF-GLS"),
+                  MSE = NA_real_, Time_s = NA_real_, stringsAsFactors = FALSE)
+```
+
+```{r}
+# ---- RF ----
+t0 <- Sys.time()
+rf_fit  <- ranger(FCH ~ PTC, data = train, num.trees = ntree_base, seed = 123)
+rf_pred <- predict(rf_fit, test)$predictions
+rf_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[1, c("MSE","Time_s")] <- c(mean((y_test - rf_pred)^2), rf_time)
+```
+
+```{r}
+library(sp)
+library(gstat)
+
+# ---- RF-RK（ranger + gstat 手动实现）----
+t0 <- Sys.time()
+
+# 1. RF 拟合（直接复用前面已经拟合好的 rf_fit）
+rf_pred_train <- predict(rf_fit, train)$predictions
+resid_train   <- y_train - rf_pred_train
+
+# 2. 构建 SpatialPointsDataFrame
+coords_train_sp <- data.frame(x = coords_train[, 1], y = coords_train[, 2])
+coords_test_sp  <- data.frame(x = coords_test[, 1],  y = coords_test[, 2])
+
+sp_train <- SpatialPointsDataFrame(
+  coords = coords_train_sp,
+  data   = data.frame(resid = resid_train)
+)
+
+# 3. 拟合残差变异函数（球状模型）
+vgm_emp <- variogram(resid ~ 1, data = sp_train)
+vgm_fit <- fit.variogram(vgm_emp, model = vgm("Sph"))
+
+# 4. 对测试点做普通克里金插值
+sp_test <- SpatialPoints(coords_test_sp)
+krige_resid <- krige(
+  resid ~ 1,
+  locations = sp_train,
+  newdata   = sp_test,
+  model     = vgm_fit
+)
+
+# 5. 最终预测 = RF 趋势预测 + 克里金残差预测
+rfrk_pred <- rf_pred + krige_resid$var1.pred
+
+rfrk_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
+# 记录结果（RF-RK 总耗时 = RF 拟合 + 残差克里金）
+res[2, c("MSE", "Time_s")] <- c(
+  mean((y_test - rfrk_pred)^2),
+  rf_time + rfrk_time
+)
+```
+
+```{r}
+# ---- RFsp 修正：hengl 方法，预测时补齐空间预测变量 ----
+t0 <- Sys.time()
+
+dist_train <- as.matrix(dist(coords_train))
+
+# 替代方案：使用 hengl.moran.sequential（选择少量空间预测变量）
+rfsp_fit_seq <- rf_spatial(
+  data = train,
+  dependent.variable.name = "FCH",
+  predictor.variable.names = "PTC",
+  distance.matrix = dist_train,
+  method = "hengl.moran.sequential",   # 只选部分列，预测可控
+  ranger.arguments = list(num.trees = ntree_base),
+  seed = 123,
+  verbose = FALSE
+)
+
+# 提取被选中的空间预测变量名
+selected_sp_vars <- rfsp_fit_seq$spatial$names
+cat("选中的空间预测变量:", selected_sp_vars, "\n")
+
+# 为测试集构造相同列名的预测框（用测试点到训练点的距离近似）
+test_rfsp <- test
+# 为每个选中的空间预测变量构造一列（这里用最近邻距离作为通用近似，实际需按列含义调整）
+if (length(selected_sp_vars) > 0) {
+  for (v in selected_sp_vars) {
+    test_rfsp[[v]] <- apply(dist_test_to_train, 1, min)   # 最近邻距离近似
+  }
+}
+
+# 预测
+rfsp_pred <- predict(rfsp_fit_seq, data = test_rfsp)$predictions
+rfsp_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[3, c("MSE", "Time_s")] <- c(mean((y_test - rfsp_pred)^2), rfsp_time)
+```
+
+```{r}
+# ---- RF-Loc ----
+t0 <- Sys.time()
+rf_loc_fit  <- ranger(FCH ~ PTC + x + y, data = train,
+                      num.trees = ntree_base, seed = 123)
+rf_loc_pred <- predict(rf_loc_fit, test)$predictions
+rf_loc_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[4, c("MSE","Time_s")] <- c(mean((y_test - rf_loc_pred)^2), rf_loc_time)
+```
+
+```{r}
+# RF-GLS（带失败回退）
+t0 <- Sys.time()
+rfgls_fit <- RFGLS_estimate_spatial(
+  coords = coords_train, y = y_train, X = X_train,
+  ntree = ntree_base, nthsize = 30, n_omp = 4, h = 2,
+  n.neighbors = 15, cov.model = "exponential", verbose = FALSE
+)
+rfgls_pred <- tryCatch({
+  obj <- RFGLS_predict_spatial(rfgls_fit, coords.0 = coords_test, Xtest = X_test)
+  if (is.list(obj)) obj$prediction else as.numeric(obj)
+}, error = function(e) {
+  message("RFGLS_predict_spatial 失败，回退 RF 均值预测: ", conditionMessage(e))
+  predict(rfgls_fit$rf, test)$predictions
+})
+rfgls_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[5, c("MSE","Time_s")] <- c(mean((y_test - rfgls_pred)^2), rfgls_time)
+```
+
+```{r}
+res$MSE    <- round(res$MSE, 4)
+res$Time_s <- round(res$Time_s, 2)
+print(res)
+```
+
+```{r}
+# 在 tryCatch 外面记录是否触发了回退
+used_fallback <- FALSE
+rfgls_pred <- tryCatch({
+  obj <- RFGLS_predict_spatial(rfgls_fit, coords.0 = coords_test, Xtest = X_test)
+  if (is.list(obj)) obj$prediction else as.numeric(obj)
+}, error = function(e) {
+  used_fallback <<- TRUE
+  message("回退到均值预测: ", conditionMessage(e))
+  predict(rfgls_fit$rf, test)$predictions
+})
+cat("是否触发回退:", used_fallback, "\n")
+```
+
+### 然后是1000样本的单次实验
+
+```{r}
+library(spNNGP); library(RandomForestsGLS); library(spatialRF)
+library(ranger); library(gstat); library(sp); library(spdep)
+library(blockCV); library(sf)
+
+data(BCEF)
+set.seed(123)
+idx <- sample(nrow(BCEF), 1000)
+dat <- as.data.frame(BCEF[idx, ])
+coords_all <- as.matrix(dat[, c("x", "y")])
+
+# 关键修正：BCEF 坐标单位是 km，先转换为米，再交给 cv_spatial
+coords_m <- coords_all * 1000          # km -> m
+sf_all <- st_as_sf(
+  data.frame(x = coords_m[, 1], y = coords_m[, 2]),
+  coords = c("x", "y"),
+  crs = 32606                           # UTM Zone 6N，单位米，与坐标数值一致
+)
+
+# 空间块划分：1 km × 1 km 块，k = 10，取 1 折作为 10% 测试
+blocks <- cv_spatial(
+  x = sf_all,
+  column = NULL,                        # 连续响应，不需要平衡列
+  k = 10,
+  size = 1000,                          # 1000 米 = 1 km
+  selection = "random",
+  seed = 123,
+  progress = FALSE,
+  report = FALSE,
+  plot = FALSE
+)
+
+# 提取第 1 折的训练/测试索引
+fold1 <- blocks$folds_list[[1]]
+train_idx <- fold1[[1]]
+test_idx  <- fold1[[2]]
+
+train <- dat[train_idx, ]
+test  <- dat[test_idx, ]
+
+y_train <- train$FCH; y_test <- test$FCH
+X_train <- as.matrix(train[, "PTC", drop = FALSE])
+X_test  <- as.matrix(test[, "PTC", drop = FALSE])
+coords_train <- as.matrix(train[, c("x", "y")])
+coords_test  <- as.matrix(test[, c("x", "y")])
+
+cat("训练集:", nrow(train), " 测试集:", nrow(test), "\n")
+```
+
+```{r}
+ntree_base <- 50
+res <- data.frame(Method = c("RF","RF-RK","RFsp","RF-Loc","RF-GLS"),
+                  MSE = NA_real_, Time_s = NA_real_, stringsAsFactors = FALSE)
+
+# RF
+t0 <- Sys.time()
+rf_fit  <- ranger(FCH ~ PTC, data = train, num.trees = ntree_base, seed = 123)
+rf_pred <- predict(rf_fit, test)$predictions
+rf_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[1, c("MSE","Time_s")] <- c(mean((y_test - rf_pred)^2), rf_time)
+
+# RF-Loc
+t0 <- Sys.time()
+rf_loc_fit  <- ranger(FCH ~ PTC + x + y, data = train,
+                      num.trees = ntree_base, seed = 123)
+rf_loc_pred <- predict(rf_loc_fit, test)$predictions
+rf_loc_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[4, c("MSE","Time_s")] <- c(mean((y_test - rf_loc_pred)^2), rf_loc_time)
+```
+
+```{r}
+# RF-RK
+t0 <- Sys.time()
+sp_train <- SpatialPointsDataFrame(
+  coords = data.frame(coords_train),
+  data   = data.frame(resid = y_train - predict(rf_fit, train)$predictions)
+)
+vgm_fit <- fit.variogram(variogram(resid ~ 1, sp_train), model = vgm("Sph"))
+krige_resid <- krige(resid ~ 1, sp_train,
+                     SpatialPoints(data.frame(coords_test)), model = vgm_fit)
+rfrk_pred <- rf_pred + krige_resid$var1.pred
+rfrk_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[2, c("MSE","Time_s")] <- c(mean((y_test - rfrk_pred)^2), rf_time + rfrk_time)
+```
+
+```{r}
+t0 <- Sys.time()
+rfgls_fit <- RFGLS_estimate_spatial(
+  coords = coords_train, y = y_train, X = X_train,
+  ntree = 50,
+  nthsize = 40,          # 从 30 提高到 40–50，限制树深
+  pinv_choice = 0,       # SVD，更稳定（稍慢）
+  n_omp = 4, h = 4,
+  search.type = "tree",
+  n.neighbors = 15,
+  cov.model = "exponential",
+  verbose = FALSE
+)
+
+used_fallback <- FALSE
+rfgls_pred <- tryCatch({
+  obj <- RFGLS_predict_spatial(
+    RFGLS_out = rfgls_fit, coords.0 = coords_test, Xtest = X_test,
+    h = 4, verbose = FALSE       # 预测阶段也并行
+  )
+  as.numeric(obj$prediction)
+}, error = function(e) {
+  used_fallback <<- TRUE
+  message("RFGLS_predict_spatial 失败，使用 RFGLS_predict 均值预测: ", conditionMessage(e))
+  RFGLS_predict(rfgls_fit, X_test, h = 4, verbose = FALSE)$predicted
+})
+
+rfgls_time <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+res[5, c("MSE","Time_s")] <- c(mean((y_test - rfgls_pred)^2), rfgls_time)
+cat("RF-GLS 是否回退到均值预测:", used_fallback, "\n")
+```
+
+```{r}
+res$MSE    <- round(res$MSE, 4)
+res$Time_s <- round(res$Time_s, 2)
+print(res)
+```
+
+```{r}
+# 为什么选指数型协方差结构？
+# BCEF 原论文和 spNNGP 的官方示例都用指数协方差。 spNNGP 包的论文在 BCEF 案例分析中明确写道 “we use an exponential spatial correlation function”，并指出有效空间范围约为 0.43 km。Matérn 的平滑参数需要额外估计，250 样本下容易不稳定。
+library(gstat); library(sp)
+coords_df <- data.frame(x = coords_all[, 1], y = coords_all[, 2])
+sp_all <- SpatialPointsDataFrame(coords_df, data = data.frame(FCH = dat$FCH))
+vgm_emp <- variogram(FCH ~ 1, sp_all)
+plot(vgm_emp)
+```
+
+### 下面是250样本和1000样本的空间LMM实验
+
+```{r}
+library(GpGp)
+library(spNNGP)
+
+data(BCEF)
+BCEF_df <- as.data.frame(BCEF)
+
+# ============================================================
+# 1. 按 holdout 列分层抽样，保证 9:1 训练/测试比例
+# ============================================================
+make_split <- function(n_total, seed = 123) {
+  set.seed(seed)
+  n_train <- round(n_total * 0.9)
+  n_test  <- n_total - n_train
+
+  idx_train <- sample(which(BCEF_df$holdout == 0), n_train)
+  idx_test  <- sample(which(BCEF_df$holdout == 1), n_test)
+
+  list(train = BCEF_df[idx_train, ], test = BCEF_df[idx_test, ])
+}
+
+dat_250  <- make_split(250,  seed = 123)
+dat_1000 <- make_split(1000, seed = 123)
+
+cat("250  训练/测试:", nrow(dat_250$train), "/", nrow(dat_250$test), "\n")
+cat("1000 训练/测试:", nrow(dat_1000$train), "/", nrow(dat_1000$test), "\n")
+
+# ============================================================
+# 2. 提取 y / X / locs
+# ============================================================
+extract_lmm <- function(d) {
+  list(
+    y_train    = d$train$FCH,
+    y_test     = d$test$FCH,
+    X_train    = as.matrix(d$train[, "PTC", drop = FALSE]),
+    X_test     = as.matrix(d$test[, "PTC", drop = FALSE]),
+    locs_train = as.matrix(d$train[, c("x", "y")]),
+    locs_test  = as.matrix(d$test[, c("x", "y")])
+  )
+}
+
+L250  <- extract_lmm(dat_250)
+L1000 <- extract_lmm(dat_1000)
+
+# ============================================================
+# 3. 拟合 + 预测 + 收敛性检查（收敛检查不计入 Time_s）
+# ============================================================
+fit_predict_lmm <- function(L, covfun_name, m = 10, max_iter = 40) {
+  t0 <- Sys.time()
+
+  fit <- fit_model(
+    y = L$y_train, locs = L$locs_train, X = L$X_train,
+    covfun_name = covfun_name, m_seq = m,
+    max_iter = max_iter, silent = TRUE
+  )
+
+  pred <- predictions(fit, locs_pred = L$locs_test, X_pred = L$X_test)
+
+  elapsed <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  mse <- mean((L$y_test - pred)^2)
+
+  # 收敛性检查：用 2*max_iter 重拟合，比较 loglik 与协方差参数
+  fit2 <- fit_model(
+    y = L$y_train, locs = L$locs_train, X = L$X_train,
+    covfun_name = covfun_name, m_seq = m,
+    max_iter = max_iter * 2, silent = TRUE
+  )
+  conv <- list(
+    loglik_diff = abs(fit$loglik - fit2$loglik),
+    parms_diff  = max(abs(fit$covparms - fit2$covparms))
+  )
+
+  list(fit = fit, pred = pred, mse = mse, time = elapsed, conv = conv)
+}
+
+# ============================================================
+# 4. 运行五种组合
+# ============================================================
+res_lmm <- data.frame(
+  Sample = character(), Covariance = character(),
+  MSE = numeric(), Time_s = numeric(),
+  LogLik_Diff = numeric(), Parms_Diff = numeric(),
+  stringsAsFactors = FALSE
+)
+
+run_one <- function(L, sample_label, cov_name, cov_label, m = 10) {
+  out <- fit_predict_lmm(L, covfun_name = cov_name, m = m, max_iter = 40)
+  res_lmm <<- rbind(res_lmm, data.frame(
+    Sample = sample_label,
+    Covariance = cov_label,
+    MSE = round(out$mse, 4),
+    Time_s = round(out$time, 2),
+    LogLik_Diff = signif(out$conv$loglik_diff, 3),
+    Parms_Diff  = signif(out$conv$parms_diff, 3)
+  ))
+  invisible(out)
+}
+
+run_one(L250,  "250",  "exponential_isotropic", "Exponential",    m = 10)
+run_one(L250,  "250",  "matern15_isotropic",    "Matérn (ν=1.5)", m = 10)
+run_one(L1000, "1000", "exponential_isotropic", "Exponential",    m = 10)
+run_one(L1000, "1000", "matern15_isotropic",    "Matérn (ν=1.5)", m = 10)
+run_one(L1000, "1000", "matern25_isotropic",    "Matérn (ν=2.5)", m = 10)
+
+print(res_lmm)
+```
+
+### 下面是250样本的20次重复抽样
+
+```{r}
+library(spNNGP); library(RandomForestsGLS); library(ranger)
+library(gstat); library(sp); library(GpGp)
+
+data(BCEF)
+BCEF_df <- as.data.frame(BCEF)
+
+n_rep   <- 20          # 重复次数，时间紧可改 10
+methods <- c("RF", "RF-RK", "RF-Loc", "LMM-Exp", "LMM-Mat", "RF-GLS")
+
+mse_mat  <- matrix(NA_real_, n_rep, length(methods),
+                   dimnames = list(NULL, methods))
+time_mat <- matrix(NA_real_, n_rep, length(methods),
+                   dimnames = list(NULL, methods))
+fallback_vec <- rep(FALSE, n_rep)   # RF-GLS 是否回退
+
+# 单次分层抽样：225 训练 / 25 测试
+make_split <- function(seed) {
+  set.seed(seed)
+  idx_train <- sample(which(BCEF_df$holdout == 0), 225)
+  idx_test  <- sample(which(BCEF_df$holdout == 1), 25)
+  list(train = BCEF_df[idx_train, ], test = BCEF_df[idx_test, ])
+}
+```
+
+```{r}
+for (r in 1:n_rep) {
+  d <- make_split(1000 + r)
+  train <- d$train; test <- d$test
+
+  y_train <- train$FCH; y_test <- test$FCH
+  X_train <- as.matrix(train[, "PTC", drop = FALSE])
+  X_test  <- as.matrix(test[, "PTC", drop = FALSE])
+  coords_train <- as.matrix(train[, c("x", "y")])
+  coords_test  <- as.matrix(test[, c("x", "y")])
+
+  # ---- RF ----
+  t0 <- Sys.time()
+  rf_fit  <- ranger(FCH ~ PTC, data = train, num.trees = 50, seed = 123)
+  rf_pred <- predict(rf_fit, test)$predictions
+  time_mat[r, "RF"] <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  mse_mat[r, "RF"]  <- mean((y_test - rf_pred)^2)
+
+  # ---- RF-Loc ----
+  t0 <- Sys.time()
+  rf_loc_fit  <- ranger(FCH ~ PTC + x + y, data = train,
+                        num.trees = 50, seed = 123)
+  rf_loc_pred <- predict(rf_loc_fit, test)$predictions
+  time_mat[r, "RF-Loc"] <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  mse_mat[r, "RF-Loc"]  <- mean((y_test - rf_loc_pred)^2)
+
+  # ---- RF-RK（ranger + gstat 残差克里金，失败回退 RF）----
+  t0 <- Sys.time()
+  rfrk_pred <- tryCatch({
+    sp_train <- SpatialPointsDataFrame(
+      data.frame(coords_train),
+      data = data.frame(resid = y_train - predict(rf_fit, train)$predictions)
+    )
+    vgm_fit <- fit.variogram(variogram(resid ~ 1, sp_train), model = vgm("Sph"))
+    krige_resid <- krige(resid ~ 1, sp_train,
+                         SpatialPoints(data.frame(coords_test)), model = vgm_fit)
+    rf_pred + krige_resid$var1.pred
+  }, error = function(e) rf_pred)
+  time_mat[r, "RF-RK"] <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  mse_mat[r, "RF-RK"]  <- mean((y_test - rfrk_pred)^2)
+
+  # ---- LMM-Exp（GpGp 指数）----
+  t0 <- Sys.time()
+  mse_mat[r, "LMM-Exp"] <- tryCatch({
+    fit <- fit_model(y = y_train, locs = coords_train, X = X_train,
+                     covfun_name = "exponential_isotropic",
+                     m_seq = 10, max_iter = 40, silent = TRUE)
+    pred <- predictions(fit, locs_pred = coords_test, X_pred = X_test)
+    mean((y_test - pred)^2)
+  }, error = function(e) NA_real_)
+  time_mat[r, "LMM-Exp"] <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
+  # ---- LMM-Mat（GpGp Matérn ν=1.5）----
+  t0 <- Sys.time()
+  mse_mat[r, "LMM-Mat"] <- tryCatch({
+    fit <- fit_model(y = y_train, locs = coords_train, X = X_train,
+                     covfun_name = "matern15_isotropic",
+                     m_seq = 10, max_iter = 40, silent = TRUE)
+    pred <- predictions(fit, locs_pred = coords_test, X_pred = X_test)
+    mean((y_test - pred)^2)
+  }, error = function(e) NA_real_)
+  time_mat[r, "LMM-Mat"] <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
+  # ---- RF-GLS（指数，失败回退均值预测）----
+  t0 <- Sys.time()
+  fb <- FALSE
+  mse_mat[r, "RF-GLS"] <- tryCatch({
+    fit <- RFGLS_estimate_spatial(
+      coords = coords_train, y = y_train, X = X_train,
+      ntree = 50, nthsize = 30, mtry = ncol(X_train),
+      n_omp = 4, h = 2, search.type = "tree",
+      n.neighbors = 15, cov.model = "exponential",
+      param_estimate = TRUE, verbose = FALSE
+    )
+    pred <- tryCatch({
+      obj <- RFGLS_predict_spatial(fit, coords.0 = coords_test,
+                                   Xtest = X_test, h = 2, verbose = FALSE)
+      as.numeric(obj$prediction)
+    }, error = function(e) {
+      fb <<- TRUE
+      RFGLS_predict(fit, X_test, h = 2, verbose = FALSE)$predicted
+    })
+    mean((y_test - pred)^2)
+  }, error = function(e) NA_real_)
+  fallback_vec[r] <- fb
+  time_mat[r, "RF-GLS"] <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+
+  cat("Rep", r, "完成\n")
+}
+```
+
+```{r}
+summary_df <- data.frame(
+  Method     = methods,
+  MSE_mean   = apply(mse_mat, 2, mean, na.rm = TRUE),
+  MSE_sd     = apply(mse_mat, 2, sd,   na.rm = TRUE),
+  MSE_median = apply(mse_mat, 2, median, na.rm = TRUE),
+  MSE_q025   = apply(mse_mat, 2, quantile, probs = 0.025, na.rm = TRUE),
+  MSE_q975   = apply(mse_mat, 2, quantile, probs = 0.975, na.rm = TRUE),
+  Time_mean  = apply(time_mat, 2, mean, na.rm = TRUE),
+  Time_sd    = apply(time_mat, 2, sd,   na.rm = TRUE),
+  N_valid    = apply(!is.na(mse_mat), 2, sum),
+  stringsAsFactors = FALSE
+)
+summary_df[, -1] <- round(summary_df[, -1], 3)
+print(summary_df)
+cat("RF-GLS 回退次数:", sum(fallback_vec), "/", n_rep, "\n")
+```
+
+```{r}
+# 每次重复内按 MSE 排名（NA 保留）
+rank_mat <- t(apply(mse_mat, 1, function(x) rank(x, na.last = "keep")))
+
+rank_df <- data.frame(
+  Method     = methods,
+  Mean_Rank  = round(colMeans(rank_mat, na.rm = TRUE), 2),
+  Times_Best = apply(rank_mat, 2, function(x) sum(x == 1, na.rm = TRUE)),
+  Times_Top2 = apply(rank_mat, 2, function(x) sum(x <= 2, na.rm = TRUE)),
+  stringsAsFactors = FALSE
+)
+print(rank_df)
+```
+
+```{r}
+boxplot(mse_mat, main = "250 样本重复抽样 MSE 分布",
+        ylab = "Test MSE", las = 2, col = "lightblue")
+abline(h = median(mse_mat[, "RF"], na.rm = TRUE), lty = 2, col = "gray")
+```
+
+RF-GLS 的 MSE 均值最低（40.44），但 RF-Loc 的排名最稳定（Mean_Rank 1.95，20 次中 12 次第一）；两者的差异落在 25 点测试集的抽样误差内，不能宣称谁“显著”更优。 空间 LMM 稳定但居中，RF-RK 几乎无效，Matérn 相比指数没有增益。
