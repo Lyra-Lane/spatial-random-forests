@@ -1,0 +1,23 @@
+# Simulation output, cached fits and local inputs for --reuse
+/rfgls_output/
+/RFGLS_experiment1/
+/RFGLS_experiment2/
+
+# Rendered notebook and intermediate files
+/BCEF.html
+/BCEF_files/
+/BCEF_cache/
+/BCEF.knit.md
+/BCEF.utf8.md
+
+# Local R and RStudio state
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.Renviron
+Rplots.pdf
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
